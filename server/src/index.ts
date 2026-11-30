@@ -61,6 +61,13 @@ import productWebsiteRoutes, {
 import backupRoutes from "./features/backup.js";
 const app = express();
 app.set('trust proxy', 1);
+
+// The POS is for staff only: tell search engines never to list any of its pages or API answers.
+// (The public website has its own address and is meant to be found.)
+app.use((_req, res, next) => {
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  next();
+});
 const port = Number(process.env.PORT) || 5000;
 
 // ---------------------------------------------------------
