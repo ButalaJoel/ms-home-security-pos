@@ -9,6 +9,7 @@
  * text. html2canvas and jsPDF are loaded only when needed.
  */
 import { whatsappNumber } from "./format";
+import { RECEIPT_PAPER_META, RECEIPT_PAPER_WIDTH_MM } from "./documents";
 
 const A4_WIDTH_MM = 210;
 const A4_HEIGHT_MM = 297;
@@ -107,7 +108,51 @@ function pageBreaks(totalHeight: number, pageHeight: number, ranges: Array<[numb
   return ends;
 }
 
+/** Till receipts become one long 80mm-wide PDF page, the same shape as the printed slip. */
+async function receiptToPdf(html: string, fileName: string): Promise<File> {
+  const widthPx = Math.round((RECEIPT_PAPER_WIDTH_MM * 96) / 25.4);
+  const iframe = document.createElement("iframe");
+  iframe.setAttribute("aria-hidden", "true");
+  iframe.style.cssText = `position:fixed;left:-10000px;top:0;width:${widthPx}px;height:1123px;border:0;visibility:hidden;`;
+  document.body.appendChild(iframe);
+  try {
+    const doc = iframe.contentDocument;
+    if (!doc) throw new Error("Could not prepare the receipt.");
+    doc.open();
+    doc.write(html);
+    doc.close();
+    applyPrintRules(doc);
+    await waitForImages(doc);
+    if (doc.fonts?.ready) await doc.fonts.ready;
+
+    iframe.style.height = "0px";
+    const totalHeight = Math.max(1, Math.ceil(doc.body.getBoundingClientRect().height || doc.documentElement.scrollHeight));
+    iframe.style.height = `${totalHeight}px`;
+
+    const [{ default: html2canvas }, { jsPDF }] = await Promise.all([import("html2canvas"), import("jspdf")]);
+    const scale = Math.max(1, Math.min(3, Math.sqrt(MAX_CANVAS_PIXELS / (widthPx * totalHeight))));
+    const canvas = await html2canvas(doc.documentElement, {
+      scale,
+      useCORS: true,
+      backgroundColor: "#ffffff",
+      width: widthPx,
+      height: totalHeight,
+      windowWidth: widthPx,
+      windowHeight: totalHeight,
+      scrollX: 0,
+      scrollY: 0,
+    });
+    const heightMm = (totalHeight * 25.4) / 96;
+    const pdf = new jsPDF({ unit: "mm", format: [RECEIPT_PAPER_WIDTH_MM, heightMm], orientation: "portrait" });
+    pdf.addImage(canvas.toDataURL("image/jpeg", 0.95), "JPEG", 0, 0, RECEIPT_PAPER_WIDTH_MM, heightMm);
+    return new File([pdf.output("blob")], fileName, { type: "application/pdf" });
+  } finally {
+    iframe.remove();
+  }
+}
+
 export async function htmlToPdf(html: string, fileName: string): Promise<File> {
+  if (html.includes(RECEIPT_PAPER_META)) return receiptToPdf(html, fileName);
   const iframe = document.createElement("iframe");
   iframe.setAttribute("aria-hidden", "true");
   // Kept off-screen but rendered at a fixed A4 width.
@@ -224,9 +269,29 @@ export function emailLink(to: string, subject: string, body: string): string {
   return `mailto:${encodeURIComponent(to)}?subject=${encodeURIComponent(subject)}&body=${encodeURIComponent(body)}`;
 }
 
+/** True for documents laid out for an 80mm till-receipt printer. */
+function isReceiptPaper(doc: Document): boolean {
+  return doc.querySelector('meta[name="paper"]')?.getAttribute("content") === "receipt-80mm";
+}
+
+/** Height of a receipt's content in mm (plus a little paper to tear off). */
+function receiptHeightMm(doc: Document): number {
+  const px = Math.ceil(doc.body.getBoundingClientRect().height || doc.documentElement.scrollHeight);
+  return Math.max(60, Math.ceil((px * 25.4) / 96) + 4);
+}
+
+/** Sizes the printed page to 80mm × the receipt's own length, so the printer feeds only what is needed. */
+function fitReceiptPage(doc: Document): void {
+  if (!isReceiptPaper(doc)) return;
+  const style = doc.createElement("style");
+  style.textContent = `@page{size:${RECEIPT_PAPER_WIDTH_MM}mm ${receiptHeightMm(doc)}mm;margin:0}`;
+  doc.head.appendChild(style);
+}
+
 /** Opens a print dialog for a standalone HTML document. */
 export function printHtml(html: string): void {
-  const printWindow = window.open("", "_blank", "width=1000,height=800");
+  const receipt = html.includes(RECEIPT_PAPER_META);
+  const printWindow = window.open("", "_blank", receipt ? "width=420,height=800" : "width=1000,height=800");
   if (!printWindow) {
     window.alert("Allow pop-ups for this app to print, then try again.");
     return;
@@ -245,6 +310,7 @@ export function printHtml(html: string): void {
         }),
     ),
   ).then(() => {
+    fitReceiptPage(printWindow.document);
     printWindow.focus();
     printWindow.print();
   });

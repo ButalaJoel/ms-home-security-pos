@@ -209,7 +209,9 @@ export type SaleForDocument = {
   customer?: string | { name?: string };
   customerName?: string;
   customerPhone?: string;
+  customerEmail?: string;
   customerAddress?: string;
+  customerType?: string;
   items?: {
     type?: string;
     customType?: string;
@@ -220,6 +222,7 @@ export type SaleForDocument = {
     quantity: number;
     unitPrice?: number;
     price?: number;
+    discountPercent?: number;
     lineTotal?: number;
     total?: number;
   }[];
@@ -229,6 +232,8 @@ export type SaleForDocument = {
   discount?: number;
   tax?: number;
   taxLabel?: string;
+  taxRate?: number;
+  taxEnabled?: boolean;
   grandTotal?: number;
   total?: number;
   paymentMethod?: string;
@@ -265,9 +270,120 @@ export function invoiceNumber(sale: SaleForDocument, settings: Settings): string
   return `${prefix}-${saleReference(sale).replace(/^MS-/, "")}`;
 }
 
-export function saleDocumentHtml(sale: SaleForDocument, kind: "invoice" | "receipt", settings: Settings): string {
+/**
+ * Marks a document as an 80mm till receipt. printHtml() and htmlToPdf() look for
+ * it and size the page to 80mm wide and exactly as tall as the receipt.
+ */
+export const RECEIPT_PAPER_META = '<meta name="paper" content="receipt-80mm">';
+export const RECEIPT_PAPER_WIDTH_MM = 80;
+
+/**
+ * Payment receipt for 80mm thermal till printers (e.g. V-POS / P1088).
+ * Same details as the A4 layout, stacked into one narrow column: black text only
+ * (thermal printers have no grey or colour), no shaded boxes, and each item on
+ * its own lines so long names and big amounts never get squeezed.
+ */
+function receiptHtml(sale: SaleForDocument, settings: Settings): string {
   const c = company(settings, sale.businessSnapshot);
-  const isReceipt = kind === "receipt";
+  const reference = saleReference(sale);
+  const total = saleTotal(sale);
+  const paid = salePaid(sale);
+  const balance = saleBalance(sale);
+  const status = salePaymentStatus(sale);
+  const date = sale.createdAt ? new Date(sale.createdAt).toLocaleString("en-GB") : new Date().toLocaleString("en-GB");
+  const money = (value: number) => escapeHtml(formatUGX(value));
+  const line = (label: string, value: string, cls = "") => `<div class="row${cls ? " " + cls : ""}"><span>${label}</span><b>${value}</b></div>`;
+
+  const items = (sale.items || [])
+    .map((item) => {
+      const name = item.name || item.productName || item.description || "Item";
+      const qty = Number(item.quantity || 0);
+      const price = Number(item.unitPrice ?? item.price ?? 0);
+      const lineTotal = Number(item.lineTotal ?? item.total ?? qty * price);
+      const notes = [
+        item.type === "custom" ? `${escapeHtml(item.customType || "Other")} · Custom item` : item.sku ? `SKU: ${escapeHtml(item.sku)}` : "",
+        item.discountPercent ? `${escapeHtml(String(item.discountPercent))}% discount` : "",
+      ].filter(Boolean).join(" · ");
+      return `<div class="item"><div class="item-name">${escapeHtml(name)}</div>${notes ? `<div class="small">${notes}</div>` : ""}
+<div class="row"><span>${qty} × ${money(price)}</span><b>${money(lineTotal)}</b></div></div>`;
+    })
+    .join("");
+
+  const lineDiscount = Number(sale.lineDiscountTotal || 0);
+  const overallDiscount = Number(sale.overallDiscount ?? sale.discount ?? 0);
+  const tax = Number(sale.tax || 0);
+  const taxLabel = escapeHtml(sale.taxLabel || settingText(settings, "taxLabel", "Tax"));
+  const taxRate = Number(sale.taxRate || 0);
+  const subtotal = Number(sale.subtotal ?? total);
+  const payments = sale.payments ?? [];
+  const initialPaid = Math.max(0, paid - payments.reduce((sum, payment) => sum + Number(payment.amount || 0), 0));
+  const paymentHistory = payments.length
+    ? `<div class="rule"></div><div class="heading">Payment history</div>
+${initialPaid > 0 ? `<div class="pay"><div class="row"><span>${escapeHtml(date)}</span><b>${money(initialPaid)}</b></div><div class="small">${escapeHtml(reference)}${sale.paymentMethod ? " · " + escapeHtml(sale.paymentMethod) : ""}</div></div>` : ""}
+${payments.map((payment) => `<div class="pay"><div class="row"><span>${escapeHtml(new Date(payment.receivedAt).toLocaleString("en-GB"))}</span><b>${money(Number(payment.amount))}</b></div><div class="small">${escapeHtml(payment.receiptNumber)} · ${escapeHtml(payment.method)}${payment.note ? " · " + escapeHtml(payment.note) : ""}</div></div>`).join("")}`
+    : "";
+  const logo = c.logo ? `<img class="logo" src="${escapeHtml(c.logo)}" alt="Company logo" crossorigin="anonymous">` : "";
+
+  return `<!doctype html><html><head><meta charset="utf-8">${RECEIPT_PAPER_META}<title>${escapeHtml(reference)}</title>
+<style>
+@page{size:${RECEIPT_PAPER_WIDTH_MM}mm 297mm;margin:0}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;background:#fff;color:#000}
+body{width:${RECEIPT_PAPER_WIDTH_MM}mm;padding:3mm 4mm 6mm;font:11px/1.35 Arial,Helvetica,sans-serif;overflow-wrap:anywhere;-webkit-print-color-adjust:exact;print-color-adjust:exact}
+p{margin:0}.center{text-align:center}.small{font-size:9.5px}
+.logo{display:block;max-width:34mm;max-height:16mm;margin:0 auto 1.5mm;object-fit:contain}
+.biz{font-size:14px;font-weight:bold;line-height:1.2}.tagline{font-size:9px;letter-spacing:.5px;text-transform:uppercase;margin-bottom:1mm}
+.title{font-size:13px;font-weight:bold;letter-spacing:1px;margin:0}
+.rule{border-top:1px dashed #000;margin:2.2mm 0}.rule.solid{border-top:1.5px solid #000}
+.row{display:flex;justify-content:space-between;align-items:baseline;gap:2mm}.row span{min-width:0}.row b{white-space:nowrap;text-align:right}
+.label{font-weight:bold}
+.heading{font-weight:bold;text-transform:uppercase;font-size:10px;letter-spacing:.5px;margin-bottom:1mm}
+.item{padding:1mm 0;break-inside:avoid;page-break-inside:avoid}.item+.item{border-top:1px dotted #000}.item-name{font-weight:bold}
+.grand{font-size:13.5px;font-weight:bold;padding:1mm 0}
+.pay{padding:.6mm 0;break-inside:avoid}
+.words{margin-top:1.5mm}
+.footer{margin-top:1mm}
+</style></head><body>
+<div class="center">${logo}<div class="biz">${escapeHtml(c.name)}</div><div class="tagline">${escapeHtml(businessTagline(c.name))}</div>
+${c.address ? `<p>${escapeHtml(c.address)}</p>` : ""}${c.phone || c.phone2 ? `<p>${escapeHtml(c.phone)}${c.phone && c.phone2 ? " · " : ""}${escapeHtml(c.phone2)}</p>` : ""}
+${c.phone3 ? `<p>${escapeHtml(c.phone3)}</p>` : ""}${c.email ? `<p>${escapeHtml(c.email)}</p>` : ""}</div>
+<div class="rule solid"></div>
+<div class="center"><p class="title">PAYMENT RECEIPT</p></div>
+<div class="rule"></div>
+${line("Receipt No:", escapeHtml(reference))}
+${line("Date:", escapeHtml(date))}
+<div class="rule"></div>
+<p class="label">Payment received from</p><p>${escapeHtml(saleCustomerName(sale))}${sale.customerType ? ` (${escapeHtml(sale.customerType)})` : ""}</p>
+${sale.customerPhone ? `<p>${escapeHtml(sale.customerPhone)}</p>` : ""}${sale.customerEmail ? `<p>${escapeHtml(sale.customerEmail)}</p>` : ""}${sale.customerAddress ? `<p>${escapeHtml(sale.customerAddress)}</p>` : ""}
+<div style="height:1.5mm"></div>
+${line("Payment method:", escapeHtml(sale.paymentMethod || "Not recorded"))}
+${line("Currency:", "UGX")}
+<div class="rule"></div>
+<div class="row heading"><span>Item · Qty × Unit price</span><span>Total</span></div>
+${items || "<p>No line items were returned for this sale.</p>"}
+<div class="rule"></div>
+${line("Subtotal", money(subtotal))}
+${lineDiscount && overallDiscount ? line("Line discounts", "− " + money(lineDiscount)) + line("Overall discount", "− " + money(overallDiscount)) : lineDiscount || overallDiscount ? line("Discount", "− " + money(lineDiscount + overallDiscount)) : ""}
+${tax ? line(`${taxLabel}${taxRate ? ` (${escapeHtml(String(taxRate))}%)` : ""}`, money(tax)) : ""}
+<div class="rule solid"></div>
+${line("Sale total", money(total), "grand")}
+<div class="rule solid"></div>
+${line("Amount received", money(paid))}
+${line("Outstanding balance", money(balance))}
+${Number(sale.change || 0) > 0 ? line("Change given", money(Number(sale.change))) : ""}
+<p class="words small"><b>Amount received in words:</b> ${escapeHtml(amountInWords(paid))}</p>
+${paymentHistory}
+<div class="rule"></div>
+<p class="small"><b>Payment status: ${escapeHtml(status)}.</b>${paid > 0 ? " This receipt records the payments shown above against the sale." : " No payment is recorded as received."}</p>
+<div class="rule"></div>
+<div class="center footer"><b>${escapeHtml(c.name)}</b><p>Thank you for your business.</p>${c.warranty ? `<p class="small">Warranty: ${escapeHtml(c.warranty)}, subject to applicable warranty conditions and exclusions.</p>` : ""}</div>
+</body></html>`;
+}
+
+export function saleDocumentHtml(sale: SaleForDocument, kind: "invoice" | "receipt", settings: Settings): string {
+  if (kind === "receipt") return receiptHtml(sale, settings);
+  const c = company(settings, sale.businessSnapshot);
+  const isReceipt = (kind as string) === "receipt"; // receipts return above; kept so this A4 layout still works for both
   const reference = saleReference(sale);
   const number = isReceipt ? reference : invoiceNumber(sale, settings);
   const total = saleTotal(sale);
