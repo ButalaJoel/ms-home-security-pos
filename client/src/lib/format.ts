@@ -89,11 +89,11 @@ function belowThousand(value: number): string {
 
 /**
  * Amount in words for documents, e.g. 1,250,000 ->
- * "Uganda Shillings One Million, Two Hundred and Fifty Thousand Only".
+ * "One Million, Two Hundred and Fifty Thousand Uganda Shillings Only".
  */
 export function amountInWords(amount: number | null | undefined): string {
   let value = Math.round(Math.abs(Number(amount) || 0));
-  if (value === 0) return "Uganda Shillings Zero Only";
+  if (value === 0) return "Zero Uganda Shillings Only";
   const groups: string[] = [];
   let scale = 0;
   while (value > 0 && scale < SCALES.length) {
@@ -108,5 +108,5 @@ export function amountInWords(amount: number | null | undefined): string {
   if (groups.length > 1 && last > 0 && last < 100) {
     words = `${groups.slice(0, -1).join(", ")} and ${groups[groups.length - 1]}`;
   }
-  return `Uganda Shillings ${words} Only`;
+  return `${words} Uganda Shillings Only`;
 }
