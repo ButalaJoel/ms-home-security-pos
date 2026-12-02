@@ -54,7 +54,6 @@ import { useNavigate } from "react-router-dom";
 import { Send } from "lucide-react";
 import ShareDialog from "../components/ShareDialog";
 import { businessTagline, invoiceNumber, saleDocumentHtml, type SaleForDocument } from "../lib/documents";
-import { printHtml } from "../lib/share";
 import { amountInWords } from "../lib/format";
 
 
@@ -552,13 +551,8 @@ export default function DocumentsPage() {
 
   // Opens a print-ready document. In the browser print dialog, choose Save as PDF to download it.
   function printSavedDocument(doc: PrintableDocument) {
-    // Receipts print on the 80mm till printer, sized to their own length.
-    if (doc.kind === "receipt") {
-      printHtml(saleDocumentHtml(doc.sale as SaleForDocument, "receipt", businessSettings));
-      return;
-    }
     const sale = doc.sale;
-    const isReceipt = (doc.kind as string) === "receipt";
+    const isReceipt = doc.kind === "receipt";
     const reference = saleReference(sale);
     const number = isReceipt ? reference : `INV-${reference.replace(/^MS-/, "")}`;
     const total = saleTotal(sale);

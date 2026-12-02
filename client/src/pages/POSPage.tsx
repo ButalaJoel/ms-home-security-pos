@@ -15,8 +15,6 @@ import {
 } from "lucide-react";
 import { API_BASE, apiFetch } from "../lib/api";
 import { amountInWords } from "../lib/format";
-import { saleDocumentHtml, type SaleForDocument, type Settings } from "../lib/documents";
-import { printHtml } from "../lib/share";
 import NumberInput from "../components/NumberInput";
 import { cacheProducts, getCachedProducts } from "../db/offlineService";
 
@@ -148,8 +146,6 @@ export default function POSPage() {
     taxLabel: "Tax",
     taxRate: 0,
   });
-  // Full business settings (name, logo, phones…) for the printed receipt.
-  const [documentSettings, setDocumentSettings] = useState<Settings>({});
 
 const taxEnabled = businessSettings.taxEnabled;
 const taxLabel = businessSettings.taxLabel;
@@ -252,7 +248,6 @@ const taxRate = taxEnabled ? businessSettings.taxRate : 0;
       const settings = result.settings ?? result;
 
       if (!cancelled) {
-        setDocumentSettings(settings && typeof settings === "object" ? (settings as Settings) : {});
         setBusinessSettings({
           taxEnabled: settings.taxEnabled === true,
           taxLabel:
@@ -618,10 +613,8 @@ const grandTotal = taxableAmount + tax;
       setSubmitting(false);
     }
   }
-  // Prints on the 80mm till printer: 80mm wide, as long as the receipt needs.
   function printReceipt() {
-    if (!savedSale) return;
-    printHtml(saleDocumentHtml(savedSale as unknown as SaleForDocument, "receipt", documentSettings));
+    window.print();
   }
 
   return (
