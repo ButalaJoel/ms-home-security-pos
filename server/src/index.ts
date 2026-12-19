@@ -48,6 +48,7 @@ import supplierRoutes from "./features/suppliers.js";
 import expenseRoutes from "./features/expenses.js";
 import productPhotoRoutes from "./features/productPhotos.js";
 import productImportRoutes from "./features/productImport.js";
+import skuRoutes, { findSkuConflict } from "./features/sku.js";
 import publicRoutes from "./features/public.js";
 import websiteOrderRoutes from "./features/websiteOrders.js";
 import { runRenameMigration, snapshotFromSettings } from "./features/businessSnapshot.js";
@@ -720,12 +721,13 @@ app.post("/api/products", requireAuth,
     const products = db.collection<ProductDocument>("products");
 
     // A duplicate SKU would make stock and sales records ambiguous.
-    const existingProduct = await products.findOne({ sku });
+    // "MD 001", "md-001" and "MD001" count as the same SKU.
+    const existingProduct = await findSkuConflict(db.collection("products"), sku);
 
     if (existingProduct) {
       res.status(409).json({
         success: false,
-        message: `SKU "${sku}" already exists.`,
+        message: `SKU "${sku}" is already used by ${existingProduct.name || "another product"} (${existingProduct.sku}). Choose the next number.`,
       });
       return;
     }
@@ -981,15 +983,12 @@ app.put("/api/products/:id", requireAuth,
 
     // Prevent changing a product's SKU to one already assigned elsewhere.
     if (updates.sku) {
-      const duplicateSku = await products.findOne({
-        sku: updates.sku,
-        _id: { $ne: productId },
-      });
+      const duplicateSku = await findSkuConflict(db.collection("products"), String(updates.sku), productId);
 
       if (duplicateSku) {
         res.status(409).json({
           success: false,
-          message: `SKU "${updates.sku}" already exists.`,
+          message: `SKU "${updates.sku}" is already used by ${duplicateSku.name || "another product"} (${duplicateSku.sku}).`,
         });
         return;
       }
@@ -2260,6 +2259,7 @@ customerType,
 // ---------------------------------------------------------
 
 app.use(productImportRoutes); // POST /api/products/import
+app.use(skuRoutes); // GET /api/sku-suggestions (last and next SKU for a category)
 app.use(publicRoutes); // /api/public/* for the website (no login, safe fields only)
 app.use(websiteOrderRoutes); // /api/public/orders (website) and /api/website-orders (staff)
 app.use(productPhotoRoutes); // /api/products/:id/photo

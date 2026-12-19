@@ -73,6 +73,17 @@ function getErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : "An unexpected error occurred.";
 }
 
+/** Same rule as the server: capitals, letters and digits only ("MD 001" = "MD-001"). */
+function normalizeSku(sku: string): string {
+  return sku.toUpperCase().replace(/[^A-Z0-9]/g, "");
+}
+
+type SkuSuggestions = { stem: string; last: string | null; next: string[] };
+
+const CUSTOM_SKU = "__custom";
+const NEW_BRAND = "__new";
+const GENERIC_BRAND = "Generic";
+
 export default function ProductsPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [search, setSearch] = useState("");
@@ -97,6 +108,10 @@ export default function ProductsPage() {
   const [importOpen, setImportOpen] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState<Product | null>(null);
   const [deleting, setDeleting] = useState(false);
+  // SKU numbering: "auto" shows the next free numbers for the category; "custom" lets staff type one.
+  const [skuMode, setSkuMode] = useState<"auto" | "custom">("auto");
+  const [skuInfo, setSkuInfo] = useState<SkuSuggestions | null>(null);
+  const [brandMode, setBrandMode] = useState<"list" | "custom">("list");
 
   async function deleteProduct(product: Product) {
     setDeleting(true);
@@ -171,6 +186,58 @@ export default function ProductsPage() {
     [products]
   );
 
+  // Brands already used, one spelling each, for the brand dropdown.
+  const brands = useMemo(() => {
+    const byKey = new Map<string, string>();
+    for (const product of products) {
+      const brand = product.brand.trim();
+      if (!brand || brand.toLowerCase() === GENERIC_BRAND.toLowerCase()) continue;
+      if (!byKey.has(brand.toLowerCase())) byKey.set(brand.toLowerCase(), brand);
+    }
+    return [...byKey.values()].sort((a, b) => a.localeCompare(b));
+  }, [products]);
+
+  const brandOptions = useMemo(() => {
+    const current = form.brand.trim();
+    const known = current === "" || current.toLowerCase() === GENERIC_BRAND.toLowerCase()
+      || brands.some((brand) => brand.toLowerCase() === current.toLowerCase());
+    return known ? brands : [...brands, current].sort((a, b) => a.localeCompare(b));
+  }, [brands, form.brand]);
+
+  // Warn straight away if the SKU is already taken (the server checks again on save).
+  const skuClash = useMemo(() => {
+    const wanted = normalizeSku(form.sku);
+    if (!wanted) return null;
+    return products.find((product) => product.id !== editingProduct?.id && normalizeSku(product.sku) === wanted) ?? null;
+  }, [products, form.sku, editingProduct]);
+
+  // When adding a product, look up the last and next SKU numbers for its category.
+  useEffect(() => {
+    if (!modalOpen || editingProduct) return;
+    const categoryName = form.category.trim();
+    if (!categoryName) return;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const response = await apiFetch(`/api/sku-suggestions?category=${encodeURIComponent(categoryName)}`);
+        const data = await response.json();
+        if (cancelled || !response.ok || !data.success) return;
+        const info: SkuSuggestions = { stem: data.stem, last: data.last, next: data.next ?? [] };
+        setSkuInfo(info);
+        if (skuMode === "auto" && info.next.length > 0) {
+          setForm((current) => ({ ...current, sku: info.next[0] }));
+        }
+      } catch {
+        // Offline or a hiccup: staff can still type a SKU by hand.
+        if (!cancelled) setSkuInfo(null);
+      }
+    }, 300);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [modalOpen, editingProduct, form.category, skuMode]);
+
   const filteredProducts = useMemo(() => {
     return products
       .filter((product) => {
@@ -224,6 +291,9 @@ export default function ProductsPage() {
     setRemovePhoto(false);
     setEditingProduct(null);
     setForm(emptyForm);
+    setSkuMode("auto");
+    setSkuInfo(null);
+    setBrandMode("list");
     setWeb(emptyWebsiteForm);
     setGallery([]);
     setFormError("");
@@ -235,6 +305,9 @@ export default function ProductsPage() {
     setPhotoFile(null);
     setRemovePhoto(false);
     setEditingProduct(product);
+    setSkuMode("custom");
+    setSkuInfo(null);
+    setBrandMode("list");
     setWeb(product.website);
     setGallery(product.gallery);
     setForm({
@@ -268,6 +341,11 @@ export default function ProductsPage() {
 
     if (!form.name.trim() || !form.sku.trim() || !form.category.trim()) {
       setFormError("Product name, SKU and category are required.");
+      return;
+    }
+
+    if (skuClash) {
+      setFormError(`SKU ${form.sku.trim().toUpperCase()} is already used by ${skuClash.name} (${skuClash.sku}). Choose the next number.`);
       return;
     }
 
@@ -724,17 +802,6 @@ export default function ProductsPage() {
                 </label>
 
                 <label className="text-sm font-medium text-slate-700">
-                  SKU *
-                  <input
-                    required
-                    value={form.sku}
-                    onChange={(event) => updateForm("sku", event.target.value)}
-                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm uppercase outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-                    placeholder="CAM-001"
-                  />
-                </label>
-
-                <label className="text-sm font-medium text-slate-700">
                   Category *
                   <input
                     required
@@ -749,15 +816,117 @@ export default function ProductsPage() {
                   </datalist>
                 </label>
 
-                <label className="text-sm font-medium text-slate-700">
-                  Brand
-                  <input
-                    value={form.brand}
-                    onChange={(event) => updateForm("brand", event.target.value)}
-                    className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
-                    placeholder="Brand name"
-                  />
-                </label>
+                <div className="text-sm font-medium text-slate-700">
+                  <label htmlFor="product-sku">SKU *</label>
+                  {!editingProduct && skuMode === "auto" && form.category.trim() && skuInfo && skuInfo.next.length > 0 ? (
+                    <select
+                      id="product-sku"
+                      value={form.sku}
+                      onChange={(event) => {
+                        if (event.target.value === CUSTOM_SKU) {
+                          setSkuMode("custom");
+                          updateForm("sku", "");
+                        } else {
+                          updateForm("sku", event.target.value);
+                        }
+                      }}
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 bg-white"
+                    >
+                      {skuInfo.next.map((sku, index) => (
+                        <option key={sku} value={sku}>
+                          {sku}{index === 0 ? " (next number)" : ""}
+                        </option>
+                      ))}
+                      <option value={CUSTOM_SKU}>Type my own…</option>
+                    </select>
+                  ) : (
+                    <input
+                      id="product-sku"
+                      required
+                      value={form.sku}
+                      onChange={(event) => updateForm("sku", event.target.value)}
+                      className={`mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 uppercase ${skuClash ? "border-red-400" : ""}`}
+                      placeholder={skuInfo?.next[0] ?? "Choose the category first"}
+                    />
+                  )}
+                  <p className="mt-1 text-xs font-normal text-slate-500">
+                    {editingProduct
+                      ? "Changing a SKU is checked against every product, including archived ones."
+                      : !form.category.trim()
+                        ? "Choose the category first: the next number appears here."
+                        : skuInfo?.last
+                          ? `Last number used: ${skuInfo.last}`
+                          : skuInfo
+                            ? `First ${skuInfo.stem} number.`
+                            : "Looking up the last number…"}
+                    {!editingProduct && skuMode === "custom" && skuInfo && skuInfo.next.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSkuMode("auto");
+                          updateForm("sku", skuInfo.next[0]);
+                        }}
+                        className="ml-2 font-semibold text-sky-700 hover:underline"
+                      >
+                        Use next number
+                      </button>
+                    )}
+                  </p>
+                  {skuClash && (
+                    <p className="mt-1 text-xs font-semibold text-red-600">
+                      Already used by {skuClash.name} ({skuClash.sku}).
+                    </p>
+                  )}
+                </div>
+
+                <div className="text-sm font-medium text-slate-700">
+                  <label htmlFor="product-brand">Brand</label>
+                  {brandMode === "list" ? (
+                    <select
+                      id="product-brand"
+                      value={form.brand}
+                      onChange={(event) => {
+                        if (event.target.value === NEW_BRAND) {
+                          setBrandMode("custom");
+                          updateForm("brand", "");
+                        } else {
+                          updateForm("brand", event.target.value);
+                        }
+                      }}
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100 bg-white"
+                    >
+                      <option value="">No brand</option>
+                      <option value={GENERIC_BRAND}>Generic / Chinese mark</option>
+                      {brandOptions.map((brand) => (
+                        <option key={brand} value={brand}>{brand}</option>
+                      ))}
+                      <option value={NEW_BRAND}>Type a new brand…</option>
+                    </select>
+                  ) : (
+                    <input
+                      id="product-brand"
+                      autoFocus
+                      value={form.brand}
+                      onChange={(event) => updateForm("brand", event.target.value)}
+                      className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                      placeholder="New brand name"
+                    />
+                  )}
+                  <p className="mt-1 text-xs font-normal text-slate-500">
+                    {brandMode === "list"
+                      ? "Pick a brand already in use so spellings stay the same."
+                      : "Check the list first so the same brand is not spelt two ways."}
+                    {brandMode === "custom" && (
+                      <button
+                        type="button"
+                        onClick={() => setBrandMode("list")}
+                        className="ml-2 font-semibold text-sky-700 hover:underline"
+                      >
+                        Pick from list
+                      </button>
+                    )}
+                  </p>
+                </div>
 
                 <label className="text-sm font-medium text-slate-700">
                   Cost price (UGX) *
