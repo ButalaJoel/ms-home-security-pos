@@ -16,6 +16,7 @@ import { Router, type Request, type Response } from "express";
 import { connectToDatabase } from "../db.js";
 import { requireAuth } from "../authMiddleware.js";
 import { cleanText, handleFailure, isMoney, sendError } from "./common.js";
+import { normalizeSku, skuStem } from "./sku.js";
 import { cleanImageUrl, copyMainPhotosInBackground, splitList, splitSpecs, WEBSITE_DEFAULTS } from "./productWebsite.js";
 
 /** Website columns from one pasted row; only columns that have something in them. */
@@ -38,10 +39,6 @@ function websiteColumns(row: Record<string, unknown>): Record<string, unknown> {
 
 const router = Router();
 
-function skuStem(category: string): string {
-  const letters = category.toUpperCase().replace(/[^A-Z]/g, "");
-  return (letters.slice(0, 3) || "ITM").padEnd(3, "X");
-}
 
 // POST /api/products/import  { products: [{ name, category, sellingPrice, costPrice?, sku?, brand?, reorderLevel? }] }
 router.post("/api/products/import", requireAuth, async (req: Request, res: Response) => {
@@ -53,7 +50,7 @@ router.post("/api/products/import", requireAuth, async (req: Request, res: Respo
     const db = await connectToDatabase();
     const products = db.collection("products");
     const current = await products.find({}, { projection: { sku: 1, name: 1, brand: 1 } }).toArray();
-    const existingSkus = new Set(current.map((product) => String(product.sku).toUpperCase()));
+    const existingSkus = new Set(current.map((product) => normalizeSku(String(product.sku ?? ""))));
     const existingNames = new Set(current.map((product) => String(product.name).toLowerCase()));
     const idBySku = new Map(current.map((product) => [String(product.sku).toUpperCase(), product._id]));
     const idByName = new Map(current.map((product) => [String(product.name).toLowerCase(), product._id]));
@@ -105,11 +102,11 @@ router.post("/api/products/import", requireAuth, async (req: Request, res: Respo
         do {
           sku = `${stem}-${String(counter).padStart(4, "0")}`;
           counter += 1;
-        } while (existingSkus.has(sku));
+        } while (existingSkus.has(normalizeSku(sku)));
       }
-      if (existingSkus.has(sku)) return void errors.push(`Row ${line} (${name}): SKU ${sku} already exists.`);
+      if (existingSkus.has(normalizeSku(sku))) return void errors.push(`Row ${line} (${name}): SKU ${sku} already exists.`);
 
-      existingSkus.add(sku);
+      existingSkus.add(normalizeSku(sku));
       existingNames.add(name.toLowerCase());
       newPhotoUrls.push(cleanImageUrl(row.imageUrl));
       documents.push({
