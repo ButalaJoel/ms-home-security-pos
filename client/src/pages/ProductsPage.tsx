@@ -42,7 +42,10 @@ type Product = {
   imageUrl: string;
   website: WebsiteForm;
   gallery: string[];
+  packs: ProductPack[];
 };
+
+type ProductPack = { name: string; size: number; price: number };
 
 type ProductForm = {
   name: string;
@@ -53,6 +56,9 @@ type ProductForm = {
   sellingPrice: string;
   quantity: string;
   reorderLevel: string;
+  // Also sold as a pair (2 single units) at its own price.
+  soldAsPair: boolean;
+  pairPrice: string;
 };
 
 const emptyForm: ProductForm = {
@@ -64,6 +70,8 @@ const emptyForm: ProductForm = {
   sellingPrice: "",
   quantity: "0",
   reorderLevel: "5",
+  soldAsPair: false,
+  pairPrice: "",
 };
 
 const formatUGX = (amount: number) =>
@@ -161,6 +169,13 @@ export default function ProductsPage() {
           active: item.active !== false,
           imageUrl: typeof item.imageUrl === "string" ? item.imageUrl : "",
           website: websiteFormFrom(item),
+          packs: Array.isArray(item.packs)
+            ? (item.packs as Record<string, unknown>[]).map((pack) => ({
+                name: String(pack.name ?? ""),
+                size: Number(pack.size ?? 1),
+                price: Number(pack.price ?? 0),
+              }))
+            : [],
           gallery: Array.isArray(item.gallery)
             ? item.gallery.map((photo) => String((photo as { url?: unknown })?.url ?? "")).filter(Boolean)
             : [],
@@ -319,6 +334,8 @@ export default function ProductsPage() {
       sellingPrice: String(product.sellingPrice),
       quantity: String(product.stock),
       reorderLevel: String(product.reorderLevel),
+      soldAsPair: product.packs.some((pack) => pack.name === "Pair"),
+      pairPrice: String(product.packs.find((pack) => pack.name === "Pair")?.price ?? ""),
     });
     setFormError("");
     setNotice("");
@@ -363,6 +380,15 @@ export default function ProductsPage() {
       return;
     }
 
+    const pairPrice = Number(form.pairPrice);
+    if (form.soldAsPair && (!form.pairPrice.trim() || !Number.isFinite(pairPrice) || pairPrice <= 0)) {
+      setFormError("Enter the price of a pair, or untick \"Also sold as a pair\".");
+      return;
+    }
+    // Keep any other packs the product has; the form manages the Pair.
+    const otherPacks = (editingProduct?.packs ?? []).filter((pack) => pack.name !== "Pair");
+    const packs = form.soldAsPair ? [...otherPacks, { name: "Pair", size: 2, price: Math.round(pairPrice) }] : otherPacks;
+
     // Stock changes must use the Inventory adjustment API.
     // Therefore, the quantity field is available only when creating a product.
     const payload = {
@@ -373,6 +399,7 @@ export default function ProductsPage() {
       costPrice,
       sellingPrice,
       reorderLevel,
+      packs,
       ...(editingProduct ? {} : { quantity }),
       ...websitePayload(web),
     };
@@ -630,6 +657,11 @@ export default function ProductsPage() {
 
                     <td className="whitespace-nowrap px-4 py-3 text-right text-xs font-semibold text-slate-800">
                       {formatUGX(product.sellingPrice)}
+                      {product.packs.map((pack) => (
+                        <span key={pack.name} className="block text-[11px] font-normal text-slate-500">
+                          {pack.name}: {formatUGX(pack.price)}
+                        </span>
+                      ))}
                     </td>
 
                     <td
@@ -952,7 +984,40 @@ export default function ProductsPage() {
                     onChange={(event) => updateForm("sellingPrice", event.target.value)}
                     className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
                   />
+                  <span className="mt-1 block text-xs font-normal text-slate-500">Price of one single unit.</span>
                 </label>
+
+                <div className="text-sm font-medium text-slate-700 sm:col-span-2">
+                  <label className="flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={form.soldAsPair}
+                      onChange={(event) => setForm((current) => ({ ...current, soldAsPair: event.target.checked }))}
+                      className="h-4 w-4 rounded border-slate-300"
+                    />
+                    Also sold as a pair
+                  </label>
+                  {form.soldAsPair && (
+                    <div className="mt-2 grid gap-2 sm:grid-cols-2">
+                      <label className="text-sm font-medium text-slate-700">
+                        Pair price (UGX) *
+                        <input
+                          required
+                          min="0"
+                          type="number"
+                          step="1"
+                          value={form.pairPrice}
+                          onChange={(event) => updateForm("pairPrice", event.target.value)}
+                          className="mt-1.5 h-11 w-full rounded-lg border border-slate-300 px-3 text-sm outline-none focus:border-sky-500 focus:ring-2 focus:ring-sky-100"
+                          placeholder={form.sellingPrice ? String(Number(form.sellingPrice) * 2) : ""}
+                        />
+                      </label>
+                      <p className="self-end pb-1 text-xs font-normal text-slate-500">
+                        Stock stays counted in single units. Selling 1 pair at the till takes 2 out of stock.
+                      </p>
+                    </div>
+                  )}
+                </div>
 
                 {!editingProduct ? (
                   <label className="text-sm font-medium text-slate-700">

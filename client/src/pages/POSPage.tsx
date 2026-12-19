@@ -30,11 +30,17 @@ type Product = {
   quantity: number;
   active?: boolean;
   imageUrl?: string;
+  // Other ways to sell it, e.g. a Pair; stock is still counted in single units.
+  packs?: ProductPack[];
 };
+
+type ProductPack = { name: string; size: number; price: number };
 
 type ProductCartItem = {
   type: "product";
   product: Product;
+  // "" = single units; otherwise the pack name, e.g. "Pair". Quantity counts packs.
+  pack: string;
   quantity: number;
   discount: number;
   // Agreed price for this sale. Starts at the catalogue price; can be
@@ -113,6 +119,47 @@ function getProductId(product: Product): string {
   return product.id;
 }
 
+function packOf(item: ProductCartItem): ProductPack | null {
+  return item.pack ? item.product.packs?.find((pack) => pack.name === item.pack) ?? null : null;
+}
+
+/** Single units one cart unit stands for (2 for a Pair line). */
+function packSize(item: ProductCartItem): number {
+  return packOf(item)?.size ?? 1;
+}
+
+/** A cart line is one product sold one way: "BF-888S as singles" and "BF-888S as pairs" are two lines. */
+function lineKey(item: CartItem): string {
+  return item.type === "product" ? `${getProductId(item.product)}|${item.pack}` : item.id;
+}
+
+function lineName(item: CartItem): string {
+  if (item.type === "custom") return item.name;
+  return item.pack ? `${item.product.name} (${item.pack})` : item.product.name;
+}
+
+/** Cost of one cart unit: the single cost times the pack size. */
+function lineCost(item: ProductCartItem): number {
+  return (item.product.costPrice ?? 0) * packSize(item);
+}
+
+/** Single units of this product already in the cart, leaving out one line. */
+function singlesInCart(cart: CartItem[], productId: string, exceptKey = ""): number {
+  return cart.reduce(
+    (sum, entry) =>
+      entry.type === "product" && getProductId(entry.product) === productId && lineKey(entry) !== exceptKey
+        ? sum + entry.quantity * packSize(entry)
+        : sum,
+    0,
+  );
+}
+
+/** Most of this line the stock allows, after the product's other lines. */
+function maxLineQuantity(cart: CartItem[], item: ProductCartItem): number {
+  const free = item.product.quantity - singlesInCart(cart, getProductId(item.product), lineKey(item));
+  return Math.max(0, Math.floor(free / packSize(item)));
+}
+
 export default function POSPage() {
   const [products, setProducts] = useState<Product[]>([]);
   const [loadingProducts, setLoadingProducts] = useState(true);
@@ -179,6 +226,13 @@ const taxRate = taxEnabled ? businessSettings.taxRate : 0;
           quantity: Number(item.quantity ?? item.stockQuantity ?? 0),
           active: item.active !== false,
           imageUrl: typeof item.imageUrl === "string" ? item.imageUrl : "",
+          packs: Array.isArray(item.packs)
+            ? (item.packs as Record<string, unknown>[]).map((pack) => ({
+                name: String(pack.name ?? ""),
+                size: Number(pack.size ?? 1),
+                price: Number(pack.price ?? 0),
+              })).filter((pack) => pack.name && pack.size > 1)
+            : [],
         }),
       );
 
@@ -351,30 +405,24 @@ const grandTotal = taxableAmount + tax;
       return;
     }
 
-    const existing = cart.find(
-      (item) => item.type === "product" && getProductId(item.product) === getProductId(product),
-    );
-
-    if ((existing?.quantity ?? 0) >= product.quantity) {
+    if (singlesInCart(cart, getProductId(product)) >= product.quantity) {
       setMessage(`Only ${product.quantity} units are available for ${product.name}.`);
       setMessageIsError(true);
       return;
     }
 
+    // "Add to cart" adds single units; the cart line's dropdown switches it to a pack.
+    const singleKey = `${getProductId(product)}|`;
     setCart((current) => {
-      const found = current.find(
-        (item) => item.type === "product" && getProductId(item.product) === getProductId(product),
-      );
+      const found = current.find((item) => lineKey(item) === singleKey);
 
       if (found) {
         return current.map((item) =>
-          item.type === "product" && getProductId(item.product) === getProductId(product)
-            ? { ...item, quantity: item.quantity + 1 }
-            : item,
+          lineKey(item) === singleKey ? { ...item, quantity: item.quantity + 1 } : item,
         );
       }
 
-      return [...current, { type: "product", product, quantity: 1, discount: 0, price: product.sellingPrice }];
+      return [...current, { type: "product", product, pack: "", quantity: 1, discount: 0, price: product.sellingPrice }];
     });
   }
 
@@ -402,10 +450,10 @@ const grandTotal = taxableAmount + tax;
     setCart((current) =>
       current
         .map((item) =>
-          (item.type === "product" ? getProductId(item.product) : item.id) === productId
+          lineKey(item) === productId
             ? {
                 ...item,
-                quantity: Math.max(0, item.type === "product" ? Math.min(item.product.quantity, item.quantity + amount) : item.quantity + amount),
+                quantity: Math.max(0, item.type === "product" ? Math.min(maxLineQuantity(current, item), item.quantity + amount) : item.quantity + amount),
               }
             : item,
         )
@@ -417,8 +465,8 @@ const grandTotal = taxableAmount + tax;
   function setLineQuantity(lineId: string, value: number) {
     setCart((current) =>
       current.map((item) => {
-        if ((item.type === "product" ? getProductId(item.product) : item.id) !== lineId) return item;
-        const limit = item.type === "product" ? Math.max(1, item.product.quantity) : Number.MAX_SAFE_INTEGER;
+        if (lineKey(item) !== lineId) return item;
+        const limit = item.type === "product" ? Math.max(1, maxLineQuantity(current, item)) : Number.MAX_SAFE_INTEGER;
         return { ...item, quantity: Math.min(limit, Math.max(1, Math.floor(value))) };
       }),
     );
@@ -428,7 +476,7 @@ const grandTotal = taxableAmount + tax;
     const price = Math.max(0, Math.round(value));
     setCart((current) =>
       current.map((item) =>
-        item.type === "product" && getProductId(item.product) === productId ? { ...item, price } : item,
+        item.type === "product" && lineKey(item) === productId ? { ...item, price } : item,
       ),
     );
   }
@@ -438,11 +486,43 @@ const grandTotal = taxableAmount + tax;
 
     setCart((current) =>
       current.map((item) =>
-        (item.type === "product" ? getProductId(item.product) : item.id) === productId
+        lineKey(item) === productId
           ? { ...item, discount: percentage }
           : item,
       ),
     );
+  }
+
+  // Switch a line between single units and a pack (e.g. Pair). The price follows the choice.
+  function setLinePack(lineId: string, packName: string) {
+    setMessage("");
+    setMessageIsError(false);
+    const item = cart.find((entry) => lineKey(entry) === lineId);
+    if (!item || item.type !== "product" || item.pack === packName) return;
+
+    const pack = packName ? item.product.packs?.find((entry) => entry.name === packName) ?? null : null;
+    const switched: ProductCartItem = {
+      ...item,
+      pack: pack ? pack.name : "",
+      price: pack ? pack.price : item.product.sellingPrice,
+    };
+    const others = cart.filter((entry) => lineKey(entry) !== lineId);
+    const target = others.find((entry) => lineKey(entry) === lineKey(switched));
+    const wanted = item.quantity + (target ? target.quantity : 0);
+    const allowed = maxLineQuantity(others.filter((entry) => entry !== target), switched);
+    if (allowed < 1) {
+      setMessage(`Not enough stock of ${item.product.name} to sell as a ${packName}.`);
+      setMessageIsError(true);
+      return;
+    }
+    const merged: ProductCartItem = { ...switched, quantity: Math.min(wanted, allowed) };
+    setCart(cart.flatMap((entry) => {
+      if (entry === target) return [];
+      return lineKey(entry) === lineId ? [merged] : [entry];
+    }));
+    if (wanted > allowed) {
+      setMessage(`Only ${allowed} ${packName || "single"}${allowed === 1 ? "" : "s"} of ${item.product.name} fit the stock.`);
+    }
   }
 
   function clearSale() {
@@ -470,16 +550,16 @@ const grandTotal = taxableAmount + tax;
 
     const unpriced = cart.find((item) => item.type === "product" && item.price <= 0);
     if (unpriced && unpriced.type === "product") {
-      setMessage(`${unpriced.product.name} has no price yet. Type the agreed price on its cart line.`);
+      setMessage(`${lineName(unpriced)} has no price yet. Type the agreed price on its cart line.`);
       setMessageIsError(true);
       return;
     }
 
     const belowCost = cart.find(
-      (item) => item.type === "product" && !!item.product.costPrice && item.price < (item.product.costPrice ?? 0),
+      (item) => item.type === "product" && lineCost(item) > 0 && item.price < lineCost(item),
     );
     if (belowCost && belowCost.type === "product") {
-      setMessage(`${belowCost.product.name} cannot be sold below its cost price. Raise the price.`);
+      setMessage(`${lineName(belowCost)} cannot be sold below its cost price. Raise the price.`);
       setMessageIsError(true);
       return;
     }
@@ -526,7 +606,7 @@ const grandTotal = taxableAmount + tax;
       overallDiscount: discount,
       taxEnabled,
       items: cart.map((item) => item.type === "product"
-        ? { type: "product", productId: getProductId(item.product), quantity: item.quantity, discount: item.discount, unitPrice: item.price }
+        ? { type: "product", productId: getProductId(item.product), quantity: item.quantity, discount: item.discount, unitPrice: item.price, ...(item.pack ? { pack: item.pack } : {}) }
         : { type: "custom", name: item.name, customType: item.itemType, quantity: item.quantity, unitPrice: item.unitPrice, discount: item.discount }),
     };
 
@@ -567,8 +647,8 @@ const grandTotal = taxableAmount + tax;
             receiptNumber: `PENDING-${clientSaleId.slice(0, 8)}`,
             items: cart.map((item) => ({
               ...(item.type === "product" ? { type: "product" as const, productId: getProductId(item.product) } : { type: "custom" as const, customType: item.itemType }),
-              productName: item.type === "product" ? item.product.name : item.name,
-              name: item.type === "custom" ? item.name : item.product.name,
+              productName: lineName(item),
+              name: lineName(item),
               quantity: item.quantity,
               unitPrice: linePrice(item),
               discountPercent: item.discount,
@@ -702,10 +782,7 @@ const grandTotal = taxableAmount + tax;
           ) : (
             <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-2 2xl:grid-cols-3">
               {filteredProducts.map((product) => {
-                const quantityInCart =
-                  cart.find(
-                    (item) => item.type === "product" && getProductId(item.product) === getProductId(product),
-                  )?.quantity ?? 0;
+                const quantityInCart = singlesInCart(cart, getProductId(product));
 
                 const unavailable = product.quantity < 1;
 
@@ -738,6 +815,11 @@ const grandTotal = taxableAmount + tax;
                       <p className="mt-3 text-sm font-bold text-slate-900">
                         {money(product.sellingPrice)}
                       </p>
+                      {product.packs?.map((pack) => (
+                        <p key={pack.name} className="text-[11px] font-semibold text-slate-500">
+                          {pack.name}: {money(pack.price)}
+                        </p>
+                      ))}
 
                       <button
                         onClick={() => addToCart(product)}
@@ -903,32 +985,50 @@ const grandTotal = taxableAmount + tax;
             ) : (
               <div className="divide-y divide-slate-200">
                 {cart.map((item) => (
-                  <div key={item.type === "product" ? item.product.id : item.id} className="py-4 first:pt-0">
+                  <div key={lineKey(item)} className="py-4 first:pt-0">
                     <div className="flex items-start justify-between gap-3">
                       <div className="min-w-0">
                         <h3 className="text-xs font-semibold leading-5 text-slate-800">
-                          {item.type === "product" ? item.product.name : item.name}
+                          {lineName(item)}
                         </h3>
                         <span className={`mt-1 inline-flex rounded-full px-2 py-0.5 text-[10px] font-semibold ${item.type === "custom" ? "bg-violet-50 text-violet-700" : "bg-slate-100 text-slate-600"}`}>
                           {item.type === "product" ? "Inventory product" : `${item.itemType} · Custom`}
                         </span>
                         {item.type === "product" ? (
                           <div className="mt-1 text-[11px] text-slate-500">
+                            {!!item.product.packs?.length && (
+                              <label className="mb-1 flex flex-wrap items-center gap-1.5">
+                                Sell as
+                                <select
+                                  value={item.pack}
+                                  onChange={(event) => setLinePack(lineKey(item), event.target.value)}
+                                  aria-label={`Sell ${item.product.name} as`}
+                                  className="rounded border border-slate-200 bg-white px-1.5 py-1 text-xs text-slate-800"
+                                >
+                                  <option value="">Single</option>
+                                  {item.product.packs.map((pack) => (
+                                    <option key={pack.name} value={pack.name}>
+                                      {pack.name} ({pack.size} units)
+                                    </option>
+                                  ))}
+                                </select>
+                              </label>
+                            )}
                             <label className="flex flex-wrap items-center gap-1.5">
-                              Price each
+                              {item.pack ? `Price per ${item.pack.toLowerCase()}` : "Price each"}
                               <NumberInput
                                 min={0}
                                 value={item.price}
-                                onValueChange={(value) => updateLinePrice(getProductId(item.product), value)}
-                                aria-label={`Agreed price for ${item.product.name}`}
-                                className={`w-28 rounded border px-1.5 py-1 text-xs text-slate-800 ${item.product.costPrice && item.price < item.product.costPrice ? "border-red-400 bg-red-50" : "border-slate-200"}`}
+                                onValueChange={(value) => updateLinePrice(lineKey(item), value)}
+                                aria-label={`Agreed price for ${lineName(item)}`}
+                                className={`w-28 rounded border px-1.5 py-1 text-xs text-slate-800 ${lineCost(item) > 0 && item.price < lineCost(item) ? "border-red-400 bg-red-50" : "border-slate-200"}`}
                               />
                             </label>
-                            {item.price !== item.product.sellingPrice && (
-                              <span className="block">List price {money(item.product.sellingPrice)}</span>
+                            {item.price !== (packOf(item)?.price ?? item.product.sellingPrice) && (
+                              <span className="block">List price {money(packOf(item)?.price ?? item.product.sellingPrice)}</span>
                             )}
-                            {!!item.product.costPrice && item.price < item.product.costPrice && (
-                              <span className="block font-semibold text-red-600">Below cost ({money(item.product.costPrice)}) — not allowed</span>
+                            {lineCost(item) > 0 && item.price < lineCost(item) && (
+                              <span className="block font-semibold text-red-600">Below cost ({money(lineCost(item))}) — not allowed</span>
                             )}
                           </div>
                         ) : (
@@ -942,9 +1042,7 @@ const grandTotal = taxableAmount + tax;
                         onClick={() =>
                           setCart((current) =>
                             current.filter((entry) =>
-                              item.type === "product"
-                                ? entry.type !== "product" || entry.product.id !== item.product.id
-                                : entry.type !== "custom" || entry.id !== item.id,
+                              lineKey(entry) !== lineKey(item),
                             ),
                           )
                         }
@@ -957,9 +1055,9 @@ const grandTotal = taxableAmount + tax;
                     <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
                       <div className="flex h-8 items-center overflow-hidden rounded-md border border-slate-200">
                         <button
-                          onClick={() => updateQuantity(item.type === "product" ? item.product.id : item.id, -1)}
+                          onClick={() => updateQuantity(lineKey(item), -1)}
                           className="h-full px-2.5 text-slate-600 hover:bg-slate-100"
-                          aria-label={`Decrease ${item.type === "product" ? item.product.name : item.name} quantity`}
+                          aria-label={`Decrease ${lineName(item)} quantity`}
                         >
                           <Minus size={13} />
                         </button>
@@ -967,18 +1065,18 @@ const grandTotal = taxableAmount + tax;
                         <NumberInput
                           integer
                           min={1}
-                          max={item.type === "product" ? Math.max(1, item.product.quantity) : undefined}
+                          max={item.type === "product" ? Math.max(1, maxLineQuantity(cart, item)) : undefined}
                           value={item.quantity}
-                          onValueChange={(value) => setLineQuantity(item.type === "product" ? getProductId(item.product) : item.id, value)}
-                          aria-label={`Quantity of ${item.type === "product" ? item.product.name : item.name}`}
+                          onValueChange={(value) => setLineQuantity(lineKey(item), value)}
+                          aria-label={`Quantity of ${lineName(item)}`}
                           className="h-full w-12 border-x border-slate-200 bg-white text-center text-xs font-semibold text-slate-900 outline-none focus:bg-sky-50"
                         />
 
                         <button
-                          onClick={() => updateQuantity(item.type === "product" ? item.product.id : item.id, 1)}
-                          disabled={item.type === "product" && item.quantity >= item.product.quantity}
+                          onClick={() => updateQuantity(lineKey(item), 1)}
+                          disabled={item.type === "product" && item.quantity >= maxLineQuantity(cart, item)}
                           className="h-full px-2.5 text-slate-600 hover:bg-slate-100 disabled:text-slate-300"
-                          aria-label={`Increase ${item.type === "product" ? item.product.name : item.name} quantity`}
+                          aria-label={`Increase ${lineName(item)} quantity`}
                         >
                           <Plus size={13} />
                         </button>
@@ -987,11 +1085,11 @@ const grandTotal = taxableAmount + tax;
                       <label className="flex items-center gap-1.5 text-[11px] text-sky-600">
                         Line discount
                         <select
-                          aria-label={`Discount for ${item.type === "product" ? item.product.name : item.name}`}
+                          aria-label={`Discount for ${lineName(item)}`}
                           value={item.discount}
                           onChange={(event) =>
                             updateLineDiscount(
-                              item.type === "product" ? item.product.id : item.id,
+                              lineKey(item),
                               event.target.value,
                             )
                           }

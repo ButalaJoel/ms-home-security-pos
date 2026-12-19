@@ -49,6 +49,7 @@ import expenseRoutes from "./features/expenses.js";
 import productPhotoRoutes from "./features/productPhotos.js";
 import productImportRoutes from "./features/productImport.js";
 import skuRoutes, { findSkuConflict } from "./features/sku.js";
+import { findPack, parsePacks, type ProductPack } from "./features/packs.js";
 import publicRoutes from "./features/public.js";
 import websiteOrderRoutes from "./features/websiteOrders.js";
 import { runRenameMigration, snapshotFromSettings } from "./features/businessSnapshot.js";
@@ -229,6 +230,8 @@ type ProductDocument = {
   quantity: number;
   reorderLevel: number;
   active: boolean;
+  // Optional packs, e.g. a Pair of radios; stock is still counted in single units.
+  packs?: ProductPack[];
   createdAt: Date;
   updatedAt: Date;
   // Website details (optional; see features/productWebsite.ts).
@@ -692,6 +695,12 @@ app.post("/api/products", requireAuth,
       return;
     }
 
+    const packsResult = parsePacks(req.body?.packs);
+    if (!packsResult.ok) {
+      res.status(400).json({ success: false, message: packsResult.message });
+      return;
+    }
+
     if (
       !isNonNegativeNumber(costPrice) ||
       !isNonNegativeNumber(sellingPrice) ||
@@ -744,6 +753,7 @@ app.post("/api/products", requireAuth,
       quantity,
       reorderLevel,
       active: true,
+      packs: packsResult.packs,
       ...WEBSITE_DEFAULTS,
       ...website.fields,
       createdAt: now,
@@ -886,6 +896,7 @@ app.put("/api/products/:id", requireAuth,
       "sellingPrice",
       "reorderLevel",
       "active",
+      "packs",
     ];
 
     const updates: Record<string, unknown> = {};
@@ -931,6 +942,15 @@ app.put("/api/products/:id", requireAuth,
           return;
         }
       }
+    }
+
+    if ("packs" in updates) {
+      const packsResult = parsePacks(updates.packs);
+      if (!packsResult.ok) {
+        res.status(400).json({ success: false, message: packsResult.message });
+        return;
+      }
+      updates.packs = packsResult.packs;
     }
 
     if ("sku" in updates) {
@@ -1608,6 +1628,7 @@ type SaleItemInput = {
   unitPrice?: number;
   quantity: number;
   discount?: number; // Per-line discount percentage from 0 to 100.
+  pack?: string; // Sell as a pack, e.g. "Pair"; absent = single units.
 };
 
 type SaleLine = {
@@ -1624,6 +1645,10 @@ type SaleLine = {
   // Catalogue price at the time of sale (differs from unitPrice when bargained).
   listPrice?: number;
   quantity: number;
+  // Sold as a pack: its name, the single units in one pack, and the single units taken from stock.
+  pack?: string;
+  packSize?: number;
+  stockQuantity?: number;
   discountPercent: number;
   discountAmount: number;
   lineTotal: number;
@@ -1727,7 +1752,7 @@ app.get("/api/dashboard", async (req: Request, res: Response) => {
           quantity: 0,
           revenue: 0,
         };
-        existing.quantity += Number(item.quantity || 0);
+        existing.quantity += Number(item.stockQuantity ?? item.quantity ?? 0); // single units (a Pair counts as 2)
         existing.revenue += Number(item.lineTotal ?? (Number(item.unitPrice || 0) * Number(item.quantity || 0)));
         bestSellers.set(key, existing);
       }
@@ -1895,7 +1920,8 @@ const paymentMethod = cleanString(req.body?.paymentMethod);
     }
 
     // Validate each line and aggregate registered products for atomic stock checks.
-    const combined = new Map<string, { quantity: number; discount: number; unitPrice?: number }>();
+    // Keyed by product and pack, so a Single line and a Pair line can carry different prices.
+    const combined = new Map<string, { productId: string; pack: string; quantity: number; discount: number; unitPrice?: number }>();
     const customItemTypes = ["Service", "Labour", "Material", "Other"] as const;
     for (const item of items) {
       if (!item || !Number.isSafeInteger(item.quantity) || item.quantity <= 0) {
@@ -1941,8 +1967,14 @@ const paymentMethod = cleanString(req.body?.paymentMethod);
         res.status(400).json({ success: false, message: "A sale contains an invalid product ID." });
         return;
       }
+      if (item.pack !== undefined && (typeof item.pack !== "string" || !item.pack.trim() || item.pack.trim().length > 30)) {
+        res.status(400).json({ success: false, message: "A sale line has an invalid pack." });
+        return;
+      }
+      const pack = typeof item.pack === "string" ? item.pack.trim() : "";
+      const combinedKey = `${item.productId}|${pack.toLowerCase()}`;
 
-      const previous = combined.get(item.productId);
+      const previous = combined.get(combinedKey);
       if (previous && previous.unitPrice !== item.unitPrice) {
         res.status(400).json({ success: false, message: "The same product cannot have different prices on separate lines." });
         return;
@@ -1956,7 +1988,9 @@ const paymentMethod = cleanString(req.body?.paymentMethod);
         res.status(400).json({ success: false, message: "Combined product quantity exceeds the supported amount." });
         return;
       }
-      combined.set(item.productId, {
+      combined.set(combinedKey, {
+        productId: item.productId,
+        pack,
         quantity: combinedQuantity,
         discount,
         unitPrice: item.unitPrice,
@@ -2007,20 +2041,35 @@ if (customerId) {
 
       // Read every registered product inside the transaction. Custom lines never
       // look up inventory and are never considered for stock deduction.
-      for (const [id, requested] of combined.entries()) {
-        const productId = new ObjectId(id);
-        const product = await products.findOne(
-          { _id: productId, active: { $ne: false } },
-          { session }
-        );
-
+      // Stock is counted in single units: a Pair line needs 2 per pair sold.
+      const singlesNeeded = new Map<string, number>();
+      for (const requested of combined.values()) {
+        const id = requested.productId;
+        let product = productsById.get(id);
         if (!product) {
-          throw new Error(`PRODUCT_NOT_FOUND:${id}`);
+          const found = await products.findOne(
+            { _id: new ObjectId(id), active: { $ne: false } },
+            { session }
+          );
+          if (!found) {
+            throw new Error(`PRODUCT_NOT_FOUND:${id}`);
+          }
+          product = found;
+          productsById.set(id, product);
         }
-        if (product.quantity < requested.quantity) {
+        let size = 1;
+        if (requested.pack) {
+          const pack = findPack(product, requested.pack);
+          if (!pack) throw new Error(`PACK_NOT_FOUND:${product.name}:${requested.pack}`);
+          size = pack.size;
+        }
+        singlesNeeded.set(id, (singlesNeeded.get(id) ?? 0) + requested.quantity * size);
+      }
+      for (const [id, needed] of singlesNeeded.entries()) {
+        const product = productsById.get(id)!;
+        if (product.quantity < needed) {
           throw new Error(`INSUFFICIENT_STOCK:${product.name}:${product.quantity}`);
         }
-        productsById.set(id, product);
       }
 
       // Build saved lines in the same order as the cashier entered them.
@@ -2044,17 +2093,21 @@ if (customerId) {
         }
 
         const product = productsById.get(item.productId!)!;
-        const listPrice = Number(product.sellingPrice);
-        const costPrice = Number(product.costPrice || 0);
+        const pack = typeof item.pack === "string" && item.pack.trim() ? findPack(product, item.pack) : null;
+        const packSize = pack ? pack.size : 1;
+        // A pack has its own price; its cost is the single cost times the pack size.
+        const listPrice = pack ? Number(pack.price) : Number(product.sellingPrice);
+        const costPrice = Number(product.costPrice || 0) * packSize;
+        const lineName = pack ? `${String(product.name ?? "")} (${pack.name})` : String(product.name ?? "");
         // The cashier may agree a different price (bargain or premium),
         // but never below the product's cost price.
         const unitPrice = item.unitPrice !== undefined ? item.unitPrice : listPrice;
         if (item.unitPrice !== undefined && unitPrice < costPrice) {
-          throw new Error(`BELOW_COST:${product.name}:${costPrice}`);
+          throw new Error(`BELOW_COST:${lineName}:${costPrice}`);
         }
         // Products imported without a price must be priced before they are sold.
         if (unitPrice <= 0) {
-          throw new Error(`NO_PRICE:${product.name}`);
+          throw new Error(`NO_PRICE:${lineName}`);
         }
         if (!Number.isFinite(unitPrice) || unitPrice < 0 || unitPrice > Number.MAX_SAFE_INTEGER) {
           throw new Error(`INVALID_PRICE:${product.name}`);
@@ -2067,7 +2120,7 @@ if (customerId) {
         saleLines.push({
           type: "product",
           productId: new ObjectId(item.productId!),
-          name: String(product.name ?? ""),
+          name: lineName,
           sku: String(product.sku ?? ""),
           category: String(product.category ?? ""),
           brand: String(product.brand ?? ""),
@@ -2075,6 +2128,7 @@ if (customerId) {
           unitCost: Number.isFinite(costPrice) ? costPrice : 0,
           listPrice,
           quantity: item.quantity,
+          ...(pack ? { pack: pack.name, packSize, stockQuantity: item.quantity * packSize } : {}),
           discountPercent,
           discountAmount,
           lineTotal: grossLine - discountAmount,
@@ -2131,17 +2185,18 @@ const grandTotal = taxableAmount + tax;
       // Use conditional stock updates as an extra guard against overselling.
       for (const line of saleLines) {
         if (line.type !== "product" || !line.productId) continue;
+        const singles = line.stockQuantity ?? line.quantity;
         const previous = await products.findOne(
           { _id: line.productId },
           { session, projection: { quantity: 1 } }
         );
-        if (!previous || previous.quantity < line.quantity) {
+        if (!previous || previous.quantity < singles) {
           throw new Error(`INSUFFICIENT_STOCK:${line.name}:${previous?.quantity ?? 0}`);
         }
 
         const update = await products.updateOne(
-          { _id: line.productId, quantity: { $gte: line.quantity }, active: { $ne: false } },
-          { $inc: { quantity: -line.quantity }, $set: { updatedAt: now } },
+          { _id: line.productId, quantity: { $gte: singles }, active: { $ne: false } },
+          { $inc: { quantity: -singles }, $set: { updatedAt: now } },
           { session }
         );
         if (update.modifiedCount !== 1) {
@@ -2154,10 +2209,10 @@ const grandTotal = taxableAmount + tax;
           productName: line.name,
           sku: line.sku ?? "",
           type: "Stock issued",
-          quantity: line.quantity,
+          quantity: singles,
           previousQuantity: previous.quantity,
-          newQuantity: previous.quantity - line.quantity,
-          change: -line.quantity,
+          newQuantity: previous.quantity - singles,
+          change: -singles,
           reason: "Customer sale",
           reference: receiptNumber,
           createdAt: now,
@@ -2231,6 +2286,11 @@ customerType,
     if (message.startsWith("INSUFFICIENT_STOCK:")) {
       const details = message.split(":");
       res.status(409).json({ success: false, message: `Insufficient stock for ${details[1]}. Available quantity: ${details[2] ?? "0"}. Refresh the catalogue and adjust the cart.` });
+      return;
+    }
+    if (message.startsWith("PACK_NOT_FOUND:")) {
+      const details = message.split(":");
+      res.status(409).json({ success: false, message: `${details[1]} is no longer sold as a ${details[2]}. Refresh the catalogue and change the cart line.` });
       return;
     }
     if (message.startsWith("NO_PRICE:")) {
